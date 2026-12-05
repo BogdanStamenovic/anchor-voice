@@ -1,0 +1,15 @@
+schema: 1
+name: anchor-voice
+description: Batch text-to-speech for morning-brief's news anchor, co-anchor and quote voices (Dia 1.6B dialogue TTS, Chatterbox fallback) with a whisper check and per-line retry.
+homepage: https://github.com/BogdanStamenovic/anchor-voice
+tags: [cli, tts, voice, gpu, python]
+install:
+  platforms: [linux]
+  setup:
+    linux: [./ownbox.sh setup]
+  update:
+    linux: [./ownbox.sh update]
+  remove:
+    linux: [./ownbox.sh remove]
+command:
+  linux: .venv/bin/anchor-voice

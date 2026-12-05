@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "anchor-voice"
+version = "0.1.0"
+description = "Batch text-to-speech for morning-brief's news anchor and quote voices (Dia 1.6B, Chatterbox fallback), with a whisper check and per-line retry."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Bogdan Stamenovic" }]
+# The front end is stdlib-only on purpose: torch and the models live in separate engine
+# venvs under ANCHOR_VOICE_HOME (off the root disk), never in this venv.
+dependencies = []
+
+[project.scripts]
+anchor-voice = "anchor_voice.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/anchor_voice"]
