@@ -31,6 +31,7 @@ def main() -> int:
     ap.add_argument("--takes", type=int, default=2)
     ap.add_argument("--exaggeration", type=float, default=0.6)
     ap.add_argument("--cfg", type=float, default=0.4)
+    ap.add_argument("--budget", type=float, default=None)  # the CLI sends it to every engine; unused here
     a = ap.parse_args()
     t_start = time.time()
     jobs = json.loads(Path(a.jobs).read_text())
