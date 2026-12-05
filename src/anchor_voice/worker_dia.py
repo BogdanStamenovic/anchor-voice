@@ -91,6 +91,17 @@ def units_for(j: dict) -> list[dict]:
     return out
 
 
+# Dia 1.6B's trained nonverbal is "(chuckle)"; its README warns that unlisted tags cause
+# artifacts. morning-brief's whitelist says "(chuckles)", so translate at the model boundary.
+DIA_TAGS = {"(chuckles)": "(chuckle)"}
+
+
+def dia_text(t: str) -> str:
+    for k, v in DIA_TAGS.items():
+        t = re.sub(re.escape(k), v, t, flags=re.I)
+    return t
+
+
 def spoken_text(t: str) -> str:
     return re.sub(r"\[S[12]\]\s*", "", t).strip()
 
@@ -220,7 +231,7 @@ def main() -> int:
                     torch.manual_seed(seed)
                     np.random.seed(seed % 2**32)
                     t0 = time.time()
-                    w = m.generate(pr[1] + u["text"], audio_prompt=pr[0], cfg_scale=a.cfg,
+                    w = m.generate(pr[1] + dia_text(u["text"]), audio_prompt=pr[0], cfg_scale=a.cfg,
                                    temperature=a.temperature, top_p=a.top_p, cfg_filter_top_k=a.topk,
                                    max_tokens=maxtok, use_torch_compile=a.compile, verbose=False)
                     dt = time.time() - t0
