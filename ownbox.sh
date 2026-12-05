@@ -44,7 +44,7 @@ engines() {
   local V="$AV/venvs/dia1"
   [ -x "$V/bin/python" ] || uv venv -q --python 3.11 "$V"
   uv pip install -q --python "$V/bin/python" --index-strategy unsafe-best-match --extra-index-url "$TORCH_IDX" \
-    torch==2.6.0 torchaudio==2.6.0 triton==3.2.0 descript-audio-codec huggingface-hub pydantic safetensors "${common[@]}"
+    torch==2.6.0 torchaudio==2.6.0 triton==3.2.0 descript-audio-codec huggingface-hub pydantic safetensors resemblyzer librosa "${common[@]}"
   # --no-deps: upstream also pulls gradio, which the batch path never uses.
   uv pip install -q --python "$V/bin/python" --no-deps "nari-tts @ git+https://github.com/nari-labs/dia@$DIA_REF"
   V="$AV/venvs/cbx"

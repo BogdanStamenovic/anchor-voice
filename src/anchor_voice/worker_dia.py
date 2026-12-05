@@ -25,7 +25,8 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from .qa import Checker, pace_ok
+from .qa import Checker, VoiceCheck, pace_ok
+from .home import ROLES
 from .text import spoken_words, turns
 
 SR = 44100
@@ -120,6 +121,8 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=0.90)
     ap.add_argument("--topk", type=int, default=45)
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--recheck-voice", action="store_true",
+                    help="on resume, run the role gate on takes made before it existed")
     ap.add_argument("--assemble-only", action="store_true",
                     help="no generation: join the chunks already rendered (after a crash)")
     a = ap.parse_args()
@@ -150,6 +153,22 @@ def main() -> int:
         p = prev.get(uid)
         if p and p.get("text") == u["text"] and Path(p["path"]).exists():
             u["best"], u["tried"] = p, p.get("takes", 1)
+    if a.recheck_voice:
+        # Takes from a run without the voice gate: re-check them (CPU) so only takes that
+        # miss their role, or the words, are rendered again.
+        try:
+            vc0 = VoiceCheck(vdir, ROLES)
+            for uid, u in units.items():
+                b = u["best"]
+                if b and len(u["roles"]) == 1 and "voice_ok" not in b:
+                    x, sr = sf.read(b["path"], dtype="float32")
+                    ok, sim, near, f0 = vc0.check(x, sr, u["roles"][0])
+                    b.update(voice_ok=ok, voice_sim=sim, voice_nearest=near, f0=f0)
+                    if not ok:
+                        b["score"] = b["score"] + 0.5
+                        log(f"{uid}: earlier take fails the role gate (nearest {near}, f0 {f0}); re-rolling")
+        except Exception as e:  # noqa: BLE001
+            log(f"recheck unavailable: {e!r}")
     resumed = sum(1 for u in units.values() if u["best"] and u["best"]["score"] <= ACCEPT)
     stats = {"gen_s": 0.0, "audio_s": 0.0, "peak_vram_gb": 0.0, "errors": 0, "units": len(units),
              "resumed_units": resumed}
@@ -194,6 +213,11 @@ def main() -> int:
         m = Dia.from_pretrained("nari-labs/Dia-1.6B-0626", compute_dtype="float16")
         log(f"model loaded in {time.time() - t_start:.1f}s")
         chk = Checker()
+        try:
+            vchk = VoiceCheck(vdir, ROLES)
+        except Exception as e:  # noqa: BLE001 - optional: without it only words are checked
+            log(f"voice check unavailable ({e!r}); checking words only")
+            vchk = None
         prompts: dict[tuple, tuple] = {}
 
         def prompt(roles: tuple[str, ...]):
@@ -266,12 +290,22 @@ def main() -> int:
                     log(f"{uid}: whisper check failed: {e!r}")
                     er, hyp = 1.0, ""
                 ok_pace = pace_ok(u["text"], dur)
-                score = er + (0 if ok_pace else 1.0)
-                log(f"{uid} take {u['tried']}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'} ({dt:.1f}s gen)")
+                ok_voice, vsim, vnear, vf0 = True, None, None, None
+                if vchk is not None and len(u["roles"]) == 1:
+                    try:
+                        ok_voice, vsim, vnear, vf0 = vchk.check(w, SR, u["roles"][0])
+                    except Exception as e:  # noqa: BLE001
+                        log(f"{uid}: voice check failed: {e!r}")
+                # Wrong voice costs like a bad line but less than garbage: if every take
+                # drifts, the one with the right words still wins.
+                score = er + (0 if ok_pace else 1.0) + (0 if ok_voice else 0.5)
+                log(f"{uid} take {u['tried']}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'}"
+                    f"{'' if ok_voice else f' WRONG VOICE (nearest {vnear}, own {vsim}, f0 {vf0})'} ({dt:.1f}s gen)")
                 if u["best"] is None or score < u["best"]["score"]:
                     p = udir / f"{uid}.wav"
                     sf.write(p, w, SR)
                     u["best"] = {"path": str(p), "wer": round(er, 3), "score": score, "hyp": hyp,
+                                 "voice_ok": ok_voice, "voice_sim": vsim, "voice_nearest": vnear, "f0": vf0,
                                  "takes": u["tried"], "roles": u["roles"]}
                 else:
                     u["best"]["takes"] = u["tried"]

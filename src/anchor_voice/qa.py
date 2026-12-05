@@ -64,3 +64,79 @@ def pace_ok(text: str, dur: float) -> bool:
         return False
     wps = n / dur
     return 1.2 <= wps <= 4.8
+
+
+class VoiceCheck:
+    """Does a take sound like its role? Resemblyzer embedding of the take against every
+    role's reference clip. Measured on the 2026-12-05 brief: Dia put only 19 of 38
+    single-speaker lines nearest their own role (anchor lines drifting male, co-anchor
+    lines female); Chatterbox 38/38. A screen, not a verdict: the embedding is a cheap
+    speaker-ID model and the Kokoro-made references sit closer to each other than real
+    voices would. Absent resemblyzer, the check is skipped (quality degrades, nothing fails)."""
+
+    MARGIN = 0.03   # another role must beat the intended one by this much to count as wrong
+    # Only a gender flip counts: the two Kokoro American male refs (coanchor am_michael,
+    # guest_male am_fenrir) are close enough that male-for-male confusions were 4 of the 21
+    # flags on 2026-12-05 and are not audible as "the wrong person" in a news read.
+    GROUP = {"anchor": "f", "female": "f", "guest_female": "f",
+             "coanchor": "m", "male": "m", "guest_male": "m"}
+
+    def __init__(self, voice_dir, roles):
+        from pathlib import Path
+        from resemblyzer import VoiceEncoder, preprocess_wav
+        import soundfile as sf
+        self._pre = preprocess_wav
+        self.enc = VoiceEncoder("cpu", verbose=False)
+        self.ref = {}
+        for r in roles:
+            p = Path(voice_dir) / f"{r}.wav"
+            if p.exists():
+                x, sr = sf.read(p, dtype="float32")
+                self.ref[r] = self._embed(x, sr)
+
+    def _embed(self, x, sr):
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+        if sr != 16000:
+            n = int(len(x) * 16000 / sr)
+            x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+        return self.enc.embed_utterance(self._pre(x, 16000))
+
+    # Pitch gate (median f0 of voiced frames, pyin), set by the morning-brief manager after
+    # listening: female roles >= 165 Hz, male roles <= 150 Hz. The flipped takes of
+    # 2026-12-05 measured 85-127 Hz for the anchor and 218 Hz for the co-anchor.
+    F0_MIN = {"f": 165.0}
+    F0_MAX = {"m": 150.0}
+
+    @staticmethod
+    def median_f0(x16):
+        import librosa
+        f, v, _ = librosa.pyin(x16, fmin=60, fmax=400, sr=16000, frame_length=1024)
+        f = f[v & ~np.isnan(f)]
+        return float(np.median(f)) if len(f) > 10 else None
+
+    def check(self, wav, sr, role):
+        """-> (ok, own similarity, nearest role, median f0)"""
+        if role not in self.ref:
+            return True, 1.0, role, None
+        x = np.asarray(wav, np.float32)
+        if sr != 16000:
+            n = int(len(x) * 16000 / sr)
+            x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+        e = self.enc.embed_utterance(self._pre(x, 16000))
+        sims = {r: float(e @ v) for r, v in self.ref.items()}
+        near = max(sims, key=sims.get)
+        ok = (near == role or sims[near] - sims[role] < self.MARGIN
+              or self.GROUP.get(near) == self.GROUP.get(role))
+        f0 = None
+        try:
+            f0 = self.median_f0(x)
+        except Exception:  # noqa: BLE001 - no librosa: embedding only
+            pass
+        g = self.GROUP.get(role)
+        if f0 is not None:
+            if g in self.F0_MIN and f0 < self.F0_MIN[g]:
+                ok = False
+            if g in self.F0_MAX and f0 > self.F0_MAX[g]:
+                ok = False
+        return ok, round(sims[role], 3), near, (round(f0) if f0 else None)
