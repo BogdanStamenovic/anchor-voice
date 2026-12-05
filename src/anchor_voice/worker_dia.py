@@ -1,12 +1,23 @@
-"""Dia 1.6B worker. Runs inside the dia engine venv. Reads jobs.json, writes <id>.wav per take
-kept, and results.json. Each role has a fixed audio prompt (voices/<set>/<role>.wav + .txt);
-a line or a dialogue is generated with the prompt of its roles prepended as [S1]/[S2]."""
+"""Dia 1.6B worker. Runs inside the dia engine venv.
+
+Each role has a fixed audio prompt (voices/<set>/<role>.wav + .txt). A line, or a chunk of a
+long line, is generated with its roles' prompts prepended as [S1]/[S2], whisper-checked and
+retried. Long lines are split into chunks (Dia's decoder holds 3072 frames, about 35 s,
+*including* the prompt; past that the production run of 2026-12-05 died on the longest
+lines) and the chunks are joined.
+
+Crash safety: results.json is rewritten after every take, chunk wavs live in
+<out>/.work/units/, and a rerun with the same --results resumes: chunks that already passed
+are not generated again."""
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 import time
+import traceback
 import zlib
 from pathlib import Path
 
@@ -15,15 +26,73 @@ import soundfile as sf
 import torch
 
 from .qa import Checker, pace_ok
-from .text import turns
+from .text import spoken_words, turns
 
 SR = 44100
-ACCEPT = 0.12   # WER at or below this ends the retries for a line
-USABLE = 0.35   # best take worse than this counts as failed -> fallback engine
+FPS = 86            # Dia/DAC frames per second
+MAX_FRAMES = 3072   # decoder max_position_embeddings
+ACCEPT = 0.12       # WER at or below this ends the retries for a chunk
+USABLE = 0.35       # best take worse than this counts as failed -> fallback engine
+MAX_WORDS = 34      # words per chunk: about 14 s of speech, under Dia's 20 s naturalness limit
+GAP = 0.25          # seconds of silence between joined chunks
 
 
 def log(*a):
     print("[dia]", *a, file=sys.stderr, flush=True)
+
+
+def sentences(t: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?])\s+", t.strip()) if s]
+
+
+def pack(parts: list[str], limit: int) -> list[str]:
+    out, cur = [], []
+    for p in parts:
+        if cur and len(spoken_words(" ".join(cur + [p])).split()) > limit:
+            out.append(" ".join(cur))
+            cur = []
+        cur.append(p)
+    if cur:
+        out.append(" ".join(cur))
+    return out
+
+
+def units_for(j: dict) -> list[dict]:
+    """Split an item into generation units. Each unit: roles (S1 role, optional S2 role) and
+    a tagged text that starts with [S1], as Dia wants."""
+    cast = j.get("cast")
+    if not cast:
+        role = j.get("speaker") or "anchor"
+        chunks = pack(sentences(spoken_text(j["text"])), MAX_WORDS)
+        return [{"roles": [role], "text": "[S1] " + c} for c in chunks]
+    # Dialogue: keep whole turns together; a turn longer than the limit is split by sentence.
+    tt: list[tuple[str, str]] = []
+    for tag, s in turns(j["text"]):
+        for c in pack(sentences(s), MAX_WORDS):
+            tt.append((tag, c))
+    groups, cur = [], []
+    for tag, s in tt:
+        if cur and len(spoken_words(" ".join(x for _, x in cur + [(tag, s)])).split()) > MAX_WORDS:
+            groups.append(cur)
+            cur = []
+        cur.append((tag, s))
+    if cur:
+        groups.append(cur)
+    out = []
+    for g in groups:
+        first = g[0][0]
+        other = "S2" if first == "S1" else "S1"
+        roles = [cast.get(first, "anchor"), cast.get(other, "coanchor")]
+        # Re-tag so the chunk opens with [S1] whoever speaks first.
+        text = " ".join(f"[{'S1' if tag == first else 'S2'}] {s}" for tag, s in g)
+        if all(tag == first for tag, _ in g):
+            roles = roles[:1]
+        out.append({"roles": roles, "text": text})
+    return out
+
+
+def spoken_text(t: str) -> str:
+    return re.sub(r"\[S[12]\]\s*", "", t).strip()
 
 
 def main() -> int:
@@ -33,113 +102,168 @@ def main() -> int:
     ap.add_argument("--voices", required=True)
     ap.add_argument("--results", required=True)
     ap.add_argument("--takes", type=int, default=3)
-    ap.add_argument("--batch", type=int, default=1)
-    ap.add_argument("--budget", type=float, default=840.0)
+    ap.add_argument("--batch", type=int, default=1)  # kept for the CLI; units run one by one
+    ap.add_argument("--budget", type=float, default=2100.0)
     ap.add_argument("--cfg", type=float, default=3.0)
     ap.add_argument("--temperature", type=float, default=1.8)
     ap.add_argument("--top-p", type=float, default=0.90)
     ap.add_argument("--topk", type=int, default=45)
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--assemble-only", action="store_true",
+                    help="no generation: join the chunks already rendered (after a crash)")
     a = ap.parse_args()
     t_start = time.time()
     jobs = json.loads(Path(a.jobs).read_text())
     out = Path(a.out)
+    udir = out / ".work" / "units"
+    udir.mkdir(parents=True, exist_ok=True)
     vdir = Path(a.voices)
-    from dia.model import Dia
-    m = Dia.from_pretrained("nari-labs/Dia-1.6B-0626", compute_dtype="float16")
-    log(f"model loaded in {time.time() - t_start:.1f}s")
-    chk = Checker()
-    prompts: dict[tuple, tuple] = {}
+    res_path = Path(a.results)
 
-    def prompt(roles: tuple[str, ...]):
-        if roles not in prompts:
-            wav, txt = [], []
-            for tag, r in zip(("[S1]", "[S2]"), roles):
-                x, sr = sf.read(vdir / f"{r}.wav", dtype="float32")
-                assert sr == SR, f"{r}.wav must be {SR} Hz"
-                wav += [x, np.zeros(int(0.25 * SR), np.float32)]
-                txt.append(f"{tag} {(vdir / f'{r}.txt').read_text().strip()}")
-            p = out / ("_prompt_" + "_".join(roles) + ".wav")
-            sf.write(p, np.concatenate(wav), SR)
-            prompts[roles] = (m.load_audio(str(p)), " ".join(txt) + " ")
-            p.unlink()
-        return prompts[roles]
+    # Plan units; resume from an earlier results.json for the same texts.
+    units: dict[str, dict] = {}
+    order: dict[str, list[str]] = {}
+    for j in jobs:
+        order[j["id"]] = []
+        for k, u in enumerate(units_for(j)):
+            uid = f"{j['id']}~{k}"
+            units[uid] = {**u, "item": j["id"], "best": None, "tried": 0}
+            order[j["id"]].append(uid)
+    prev = {}
+    if res_path.exists():
+        try:
+            prev = json.loads(res_path.read_text()).get("units", {})
+        except (OSError, ValueError):
+            prev = {}
+    for uid, u in units.items():
+        p = prev.get(uid)
+        if p and p.get("text") == u["text"] and Path(p["path"]).exists():
+            u["best"], u["tried"] = p, p.get("takes", 1)
+    resumed = sum(1 for u in units.values() if u["best"] and u["best"]["score"] <= ACCEPT)
+    stats = {"gen_s": 0.0, "audio_s": 0.0, "peak_vram_gb": 0.0, "errors": 0, "units": len(units),
+             "resumed_units": resumed}
 
-    def plan(j):
-        cast = j.get("cast")
-        if cast:
-            roles = (cast.get("S1", "anchor"), cast.get("S2", "coanchor"))
-            text = " ".join(f"[{t}] {s}" for t, s in turns(j["text"]))
-        else:
-            roles = (j.get("speaker") or "anchor",)
-            text = "[S1] " + j["text"].strip()
-        return roles, text
-
-    best: dict[str, dict] = {}
-    pending = sorted(jobs, key=lambda j: len(j["text"]))
-    gen_s = audio_s = 0.0
-    peak = 0.0
-    for take in range(a.takes):
-        if not pending:
-            break
-        if take > 0 and time.time() - t_start > a.budget:
-            log(f"budget {a.budget:.0f}s spent; no retry for {len(pending)} lines")
-            break
-        nxt = []
-        for k in range(0, len(pending), a.batch):
-            grp = pending[k:k + a.batch]
-            if take > 0 and time.time() - t_start > a.budget:
-                nxt += grp
+    def assemble() -> dict:
+        lines = {}
+        for iid, uids in order.items():
+            us = [units[u] for u in uids]
+            if not all(u["best"] for u in us):
                 continue
-            plans = [plan(j) for j in grp]
-            ps = [prompt(r) for r, _ in plans]
-            texts = [p[1] + t for p, (_, t) in zip(ps, plans)]
-            # max_tokens counts the audio prompt's frames too (86 frames/s); without them a
-            # dialogue with two 6 s prompts gets cut off mid-sentence.
-            maxtok = max(int(p[0].shape[0] + 86 * (len(t.split()) / 2.2 + 3) * 1.3) for p, (_, t) in zip(ps, plans))
-            seed = zlib.crc32(grp[0]["id"].encode()) + 7919 * take
-            torch.manual_seed(seed)
-            np.random.seed(seed % 2**32)
-            t0 = time.time()
-            res = m.generate(texts if len(grp) > 1 else texts[0],
-                             audio_prompt=[p[0] for p in ps] if len(grp) > 1 else ps[0][0],
-                             cfg_scale=a.cfg, temperature=a.temperature, top_p=a.top_p,
-                             cfg_filter_top_k=a.topk, max_tokens=maxtok,
-                             use_torch_compile=a.compile, verbose=False)
-            dt = time.time() - t0
-            gen_s += dt
-            peak = max(peak, torch.cuda.max_memory_reserved() / 2**30)
-            res = res if isinstance(res, list) else [res]
-            for j, (roles, text), w in zip(grp, plans, res):
+            p = out / f"{iid}.wav"
+            gap = np.zeros(int(GAP * SR), np.float32)
+            parts = []
+            for u in us:
+                parts += [sf.read(u["best"]["path"], dtype="float32")[0], gap]
+            w = np.concatenate(parts[:-1])
+            tmp = p.with_suffix(".tmp.wav")
+            sf.write(tmp, w, SR)
+            os.replace(tmp, p)
+            n = [len(spoken_words(u["text"]).split()) for u in us]
+            er = sum(u["best"]["wer"] * k for u, k in zip(us, n)) / max(1, sum(n))
+            lines[iid] = {"path": str(p), "duration_s": round(len(w) / SR, 3), "wer": round(er, 3),
+                          "takes": max(u["best"]["takes"] for u in us), "chunks": len(us),
+                          "ok": all(u["best"]["score"] <= USABLE for u in us),
+                          "score": max(u["best"]["score"] for u in us)}
+        return lines
+
+    def save(final: bool = False):
+        st = {**stats, "gen_s": round(stats["gen_s"], 1), "audio_s": round(stats["audio_s"], 1),
+              "rtf": round(stats["gen_s"] / stats["audio_s"], 3) if stats["audio_s"] else None,
+              "wall_s": round(time.time() - t_start, 1), "final": final}
+        doc = {"units": {k: {**(u["best"] or {}), "text": u["text"]} for k, u in units.items() if u["best"]},
+               "lines": assemble() if final else {}, "stats": st}
+        tmp = res_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, indent=1))
+        os.replace(tmp, res_path)
+
+    todo = [uid for uid, u in units.items() if not (u["best"] and u["best"]["score"] <= ACCEPT)]
+    log(f"{len(jobs)} lines -> {len(units)} chunks; {resumed} already done, {len(todo)} to render")
+    if todo and not a.assemble_only:
+        from dia.model import Dia
+        m = Dia.from_pretrained("nari-labs/Dia-1.6B-0626", compute_dtype="float16")
+        log(f"model loaded in {time.time() - t_start:.1f}s")
+        chk = Checker()
+        prompts: dict[tuple, tuple] = {}
+
+        def prompt(roles: tuple[str, ...]):
+            if roles not in prompts:
+                wav, txt = [], []
+                for tag, r in zip(("[S1]", "[S2]"), roles):
+                    x, sr = sf.read(vdir / f"{r}.wav", dtype="float32")
+                    assert sr == SR, f"{r}.wav must be {SR} Hz"
+                    wav += [x, np.zeros(int(0.25 * SR), np.float32)]
+                    txt.append(f"{tag} {(vdir / f'{r}.txt').read_text().strip()}")
+                p = udir / ("_prompt_" + "_".join(roles) + ".wav")
+                sf.write(p, np.concatenate(wav), SR)
+                prompts[roles] = (m.load_audio(str(p)), " ".join(txt) + " ")
+                p.unlink()
+            return prompts[roles]
+
+        fatal = False
+        for take in range(a.takes):
+            if not todo or fatal:
+                break
+            if take > 0 and time.time() - t_start > a.budget:
+                log(f"budget {a.budget:.0f}s spent; no retry for {len(todo)} chunks")
+                break
+            nxt = []
+            for uid in sorted(todo, key=lambda x: len(units[x]["text"])):
+                u = units[uid]
+                if fatal or (take > 0 and time.time() - t_start > a.budget):
+                    nxt.append(uid)
+                    continue
+                try:
+                    pr = prompt(tuple(u["roles"]))
+                    est = FPS * (len(spoken_words(u["text"]).split()) / 2.2 + 3) * 1.3
+                    maxtok = int(min(MAX_FRAMES, pr[0].shape[0] + est))
+                    seed = zlib.crc32(uid.encode()) + 7919 * u["tried"]
+                    torch.manual_seed(seed)
+                    np.random.seed(seed % 2**32)
+                    t0 = time.time()
+                    w = m.generate(pr[1] + u["text"], audio_prompt=pr[0], cfg_scale=a.cfg,
+                                   temperature=a.temperature, top_p=a.top_p, cfg_filter_top_k=a.topk,
+                                   max_tokens=maxtok, use_torch_compile=a.compile, verbose=False)
+                    dt = time.time() - t0
+                    stats["gen_s"] += dt
+                    stats["peak_vram_gb"] = max(stats["peak_vram_gb"], round(torch.cuda.max_memory_reserved() / 2**30, 2))
+                except torch.cuda.OutOfMemoryError:
+                    stats["errors"] += 1
+                    log(f"{uid}: CUDA out of memory\n{traceback.format_exc(limit=2)}")
+                    torch.cuda.empty_cache()
+                    nxt.append(uid)
+                    continue
+                except Exception as e:  # noqa: BLE001 - one bad chunk must not end the batch
+                    stats["errors"] += 1
+                    log(f"{uid}: generation failed: {e!r}\n{traceback.format_exc(limit=3)}")
+                    if "CUDA error" in str(e) or "device-side" in str(e):
+                        fatal = True   # the context is unusable; save and let the CLI fall back
+                    nxt.append(uid)
+                    continue
+                u["tried"] += 1
                 if w is None or len(w) == 0:
-                    nxt.append(j)
-                    log(f"{j['id']} take {take + 1}: empty")
+                    log(f"{uid} take {u['tried']}: empty")
+                    nxt.append(uid)
                     continue
                 w = np.asarray(w, np.float32)
                 dur = len(w) / SR
-                audio_s += dur
-                er, hyp = chk.score(w, SR, text)
-                ok_pace = pace_ok(text, dur)
+                stats["audio_s"] += dur
+                er, hyp = chk.score(w, SR, u["text"])
+                ok_pace = pace_ok(u["text"], dur)
                 score = er + (0 if ok_pace else 1.0)
-                log(f"{j['id']} take {take + 1}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'} ({dt:.1f}s gen)")
-                cur = best.get(j["id"])
-                if cur is None or score < cur["score"]:
-                    p = out / f"{j['id']}.wav"
+                log(f"{uid} take {u['tried']}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'} ({dt:.1f}s gen)")
+                if u["best"] is None or score < u["best"]["score"]:
+                    p = udir / f"{uid}.wav"
                     sf.write(p, w, SR)
-                    best[j["id"]] = {"path": str(p), "duration_s": round(dur, 3), "wer": round(er, 3),
-                                     "score": score, "takes": take + 1, "hyp": hyp, "roles": list(roles)}
+                    u["best"] = {"path": str(p), "wer": round(er, 3), "score": score, "hyp": hyp,
+                                 "takes": u["tried"], "roles": u["roles"]}
                 else:
-                    cur["takes"] = take + 1
+                    u["best"]["takes"] = u["tried"]
                 if score > ACCEPT:
-                    nxt.append(j)
-        pending = nxt
-    for b in best.values():
-        b["ok"] = b["score"] <= USABLE
-    stats = {"gen_s": round(gen_s, 1), "audio_s": round(audio_s, 1),
-             "rtf": round(gen_s / audio_s, 3) if audio_s else None, "peak_vram_gb": round(peak, 2),
-             "wall_s": round(time.time() - t_start, 1)}
-    Path(a.results).write_text(json.dumps({"lines": best, "stats": stats}, indent=1))
-    log("stats", stats)
+                    nxt.append(uid)
+                save()
+            todo = nxt
+    save(final=True)
+    log("stats", json.loads(res_path.read_text())["stats"])
     return 0
 
 

@@ -28,6 +28,17 @@ shots.json ──> anchor-voice (stdlib front end, takes the shared GPU lock)
 - **The feedback loop:** whisper WER against the text (tags and nonverbals removed,
   numbers normalised) plus a words-per-second sanity band (1.2-4.8) that catches Dia's
   occasional runaway takes. Best take wins; retries stop starting after `--budget` seconds.
+- **Long lines are chunked.** Dia's decoder holds 3072 frames (about 35 s) *including* the
+  6-13 s voice prompt, and its output gets rushed past about 20 s. Lines are split at
+  sentence (and, for dialogues, turn) boundaries into chunks of at most 34 words, rendered
+  and checked separately, and joined with 0.25 s gaps. The first production run (2026-12-05,
+  43 lines) died on exactly the 6 longest lines before this existed.
+- **Crash-safe and resumable.** `results-dia.json` is rewritten after every take and chunk
+  wavs live in `DIR/.work/units/`. If the worker dies, the finished chunks are still joined
+  and used. Rerunning the same `--in`/`--out` skips chunks that already passed (`--fresh`
+  starts over). Fallback wavs are rendered in `DIR/.work/chatterbox/` and copied in only for
+  lines Dia has nothing for, so they never overwrite a Dia take. The worker log is
+  `DIR/.work/dia.log`.
 - **Why the heavy parts live elsewhere:** the engine venvs (torch, ~5 GB each), the weights
   (~10 GB) and caches go under `ANCHOR_VOICE_HOME` (`/mnt/anchor-voice`, an ext4 image on the
   Windows disk, when mounted), because root on archserver has about 1 GB free.
@@ -68,8 +79,10 @@ Exit 0 only when every line was produced.
 |---|---|---|
 | `--takes` | 3 | max Dia takes per line |
 | `--batch` | 1 (`ANCHOR_VOICE_BATCH`) | lines per Dia forward pass |
-| `--budget` | 780 s | no new retry round starts after this |
+| `--budget` | 2100 s | no new retry round starts after this |
 | `--fallback` | chatterbox | engine for lines Dia failed, or `none` |
+| `--fresh` | off | ignore an earlier run's finished takes in the same `--out` |
+| `--compile` (`ANCHOR_VOICE_COMPILE=1`) | off | torch.compile the decoder; not yet measured here |
 | `ANCHOR_VOICE_GPU_LOCK` | `/tmp/morning-brief-gpu.lock` | flock path; empty disables it (for a caller already holding the lock) |
 | `ANCHOR_VOICE_VERBOSE=1` | | show the per-take log |
 

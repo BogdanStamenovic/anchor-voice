@@ -60,7 +60,7 @@ def load_items(path: Path) -> list[dict]:
 
 
 def run_engine(engine: str, items: list[dict], out: Path, vdir: Path, work: Path,
-               extra: list[str]) -> dict:
+               extra: list[str], fresh: bool = False) -> dict:
     py = venv_python(engine)
     if not py.exists():
         err(f"engine {engine} not installed ({py} missing); run ownbox update anchor-voice")
@@ -68,21 +68,44 @@ def run_engine(engine: str, items: list[dict], out: Path, vdir: Path, work: Path
     jobs = work / f"jobs-{engine}.json"
     res = work / f"results-{engine}.json"
     jobs.write_text(json.dumps(items, ensure_ascii=False))
-    res.unlink(missing_ok=True)
-    cmd = [str(py), "-m", ENGINES[engine][1], "--jobs", str(jobs), "--out", str(out),
-           "--voices", str(vdir), "--results", str(res), *extra]
+    if fresh:
+        res.unlink(missing_ok=True)
+    base = [str(py), "-m", ENGINES[engine][1], "--jobs", str(jobs), "--out", str(out),
+            "--voices", str(vdir), "--results", str(res)]
     e = env()
     Path(e["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     sp = home() / "venvs" / ENGINES[engine][0]
     libs = sorted(str(p) for p in sp.glob("lib/python3.*/site-packages/nvidia/*/lib"))
     e["LD_LIBRARY_PATH"] = ":".join(libs + [e.get("LD_LIBRARY_PATH", "")])
-    r = subprocess.run(cmd, env=e, stderr=None if os.environ.get("ANCHOR_VOICE_VERBOSE") else subprocess.PIPE,
-                       text=True)
-    if r.returncode != 0:
-        err(f"engine {engine} exited {r.returncode}: {(r.stderr or '')[-800:]}")
+    verbose = bool(os.environ.get("ANCHOR_VOICE_VERBOSE"))
+    log_path = work.parent / f"engine-{engine}.log"
+    with open(log_path, "a") as lf:
+        lf.write(f"--- {time.strftime('%F %T')} {' '.join(extra)}\n")
+        lf.flush()
+        # The worker's full stderr always goes to OUT/engine-<name>.log (and to our stderr
+        # too when verbose): after a crash the reason must survive even when the caller
+        # only keeps a tail of our stderr, or nothing because a fallback covered it.
+        if verbose:
+            p = subprocess.Popen(base + extra, env=e, stderr=subprocess.PIPE, text=True)
+            for line in p.stderr:
+                lf.write(line)
+                lf.flush()
+                sys.stderr.write(line)
+            rc = p.wait()
+        else:
+            rc = subprocess.run(base + extra, env=e, stderr=lf, text=True).returncode
+        lf.write(f"--- exit {rc}\n")
+    run_engine.last_rc = rc
+    if rc != 0:
+        err(f"engine {engine} exited {rc}; log {log_path}: {log_path.read_text()[-800:]}")
     if not res.exists():
         return {}
-    return json.loads(res.read_text())
+    doc = json.loads(res.read_text())
+    if engine == "dia" and not doc.get("stats", {}).get("final"):
+        # Crashed mid-run: join whatever chunks exist (no model load, no GPU).
+        subprocess.run(base + ["--assemble-only"], env=e, stderr=subprocess.DEVNULL)
+        doc = json.loads(res.read_text())
+    return doc
 
 
 def cmd_batch(a) -> int:
@@ -109,19 +132,35 @@ def cmd_batch(a) -> int:
         extra = ["--takes", str(a.takes), "--budget", str(a.budget)]
         if a.engine == "dia":
             extra += ["--batch", str(a.batch)] + (["--compile"] if a.compile else [])
-        r = run_engine(a.engine, items, out, vdir, work, extra)
+        r = run_engine(a.engine, items, out, vdir, work, extra, fresh=a.fresh)
         for i, v in r.get("lines", {}).items():
             if v.get("ok"):
                 produced[i] = {**v, "engine": a.engine}
         stats = {a.engine: r.get("stats")}
+        rc_main = getattr(run_engine, "last_rc", 0)
+        reasons = {}
+        for it in items:
+            v = r.get("lines", {}).get(it["id"])
+            if it["id"] in produced:
+                continue
+            if v is None:
+                reasons[it["id"]] = f"{a.engine}: no take (worker exit {rc_main})"
+            else:
+                reasons[it["id"]] = f"{a.engine}: best WER {v.get('wer')} after {v.get('takes')} takes"
         left = [it for it in items if it["id"] not in produced]
         fb = a.fallback if a.fallback != "none" else None
         if left and fb and fb != a.engine:
             err(f"{len(left)} lines failed on {a.engine}; trying {fb}")
-            r2 = run_engine(fb, left, out, vdir, work, ["--takes", "2"])
+            # Fallback wavs go to their own directory and are copied in only for lines the
+            # main engine has nothing usable for, so they never overwrite a Dia take.
+            fbdir = work / fb
+            fbdir.mkdir(exist_ok=True)
+            r2 = run_engine(fb, left, fbdir, vdir, work, ["--takes", "2"], fresh=True)
             for i, v in r2.get("lines", {}).items():
-                if v.get("ok"):
-                    produced[i] = {**v, "engine": fb}
+                if v.get("ok") and Path(v["path"]).exists():
+                    dst = out / f"{i}.wav"
+                    shutil.copyfile(v["path"], dst)
+                    produced[i] = {**v, "path": str(dst), "engine": fb}
             stats[fb] = r2.get("stats")
         # A line both engines missed still keeps the primary's best take if one exists:
         # an imperfect line beats a hole. It is flagged in the manifest.
@@ -136,6 +175,8 @@ def cmd_batch(a) -> int:
         manifest.append({"id": it["id"], "path": v["path"], "duration_s": v["duration_s"],
                          "engine": v["engine"], "voice": a.voice, "speaker": it.get("speaker") or "anchor",
                          "cast": it.get("cast"), "wer": v.get("wer"), "takes": v.get("takes"),
+                         "attempted": [a.engine] + ([a.fallback] if it["id"] in reasons and a.fallback not in ("none", a.engine) else []),
+                         **({"fallback_reason": reasons[it["id"]]} if it["id"] in reasons else {}),
                          **({"degraded": True} if v.get("degraded") else {})})
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1))
     wall = time.time() - t0
@@ -204,6 +245,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--budget", type=float, default=2100.0, help="seconds after which no more retries start")
     b.add_argument("--compile", action="store_true", default=os.environ.get("ANCHOR_VOICE_COMPILE") == "1",
                    help="torch.compile Dia's decoder (slow first run, cached after)")
+    b.add_argument("--fresh", action="store_true",
+                   help="ignore finished takes from an earlier run into the same --out (default: resume)")
     b.set_defaults(fn=cmd_batch)
     sub.add_parser("engines", help="list engines").set_defaults(fn=cmd_engines)
     sub.add_parser("doctor", help="check the install").set_defaults(fn=cmd_doctor)
