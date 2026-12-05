@@ -247,7 +247,13 @@ def main() -> int:
                 w = np.asarray(w, np.float32)
                 dur = len(w) / SR
                 stats["audio_s"] += dur
-                er, hyp = chk.score(w, SR, u["text"])
+                torch.cuda.empty_cache()   # give CTranslate2 room next to Dia's torch cache
+                try:
+                    er, hyp = chk.score(w, SR, u["text"])
+                except Exception as e:  # noqa: BLE001 - an unscorable take is kept, never fatal
+                    stats["errors"] += 1
+                    log(f"{uid}: whisper check failed: {e!r}")
+                    er, hyp = 1.0, ""
                 ok_pace = pace_ok(u["text"], dur)
                 score = er + (0 if ok_pace else 1.0)
                 log(f"{uid} take {u['tried']}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'} ({dt:.1f}s gen)")
