@@ -88,20 +88,50 @@ Exit 0 only when every line was produced.
 
 ## Limitations
 
-- **Speed is the weak point.** Dia 1.6B on the RTX 4060 measured RTF 3.8 single-line (20-65 s
-  per 7-14 s clip, with a busy CPU), plus about 60 s model load. See "Measurements" for the
-  45-line batch numbers.
-- The whisper check only measures words. It does not notice a role coming out in the wrong
-  voice, odd prosody, or a mispronounced name that whisper still guesses right.
-- UTMOS rated flat Kokoro (4.50) above every Dia take; that predictor does not reward
-  emphasis, so it was used only as a screen.
-- Dia is English only, and Serbian place names are pronounced the English way.
-- Dia2 (the newer model) is not an engine here: its 2B weights are fp32 (7.5 GB) and do not
-  fit 8 GB without a bf16 cast, and the cast version sounded robotic to the listener.
+- **Dia does not reliably hold a role's voice.** On the 2026-12-05 brief (43 lines, 50 chunks),
+  with the first anchor prompt, only 19 of 38 single-speaker lines were nearest their own
+  role by speaker embedding; anchor lines came out at 85-127 Hz (male-sounding) and a
+  co-anchor line at 218 Hz. Chatterbox on the same lines: 38 of 38. The role gate (embedding
+  gender + pitch band) now catches this and re-rolls, but every re-roll costs about 30 s.
+  The longer anchor prompt (see SOURCES.md) roughly doubled the first-take pass rate on the
+  hard lines; it did not make drift go away.
+- **The role gate is a screen.** Resemblyzer and pyin both err: pyin halves or doubles pitch
+  on creaky or noisy audio (a 399 Hz "female" reading on a non-speech take), and the
+  Kokoro-made male references sit close to each other, so only gender flips count.
+  Dialogue chunks are checked only for "both genders present in proportion", not per turn.
+- **Speed.** Dia 1.6B on the RTX 4060: RTF 3.0-3.8 (about 20-55 s per 5-17 s chunk), so a
+  45-line brief is about 35 min with the whisper retries alone, more with role re-rolls.
+  `--batch 3` was not faster (a batch lasts as long as its longest member); `--compile` is
+  not measured yet.
+- **About 12 % of first takes are non-speech** (13-18 s of mumble that whisper transcribes as
+  "Thank you." or "We'll be right back."). The whisper check catches them; they cost time.
+- The whisper check only measures words: odd prosody, or a mispronounced name whisper still
+  guesses right, passes.
+- UTMOS rated flat Kokoro (4.50) and Chatterbox (4.45) above Dia (3.43); that predictor does
+  not reward emphasis, so it was only used as a screen for broken audio.
+- Dia is English only; Serbian place names are pronounced the English way.
+- Dia2 is not an engine: its 2B weights are fp32 (7.5 GB) and do not fit 8 GB without a bf16
+  cast, and the cast version sounded robotic to the listener.
 
-## Measurements
+## Measurements (2026-12-05, RTX 4060, 15 GB RAM)
 
-10-line test (2 dialogues, 1 nonverbal line), dev checkout, batch 3, 2026-12-05: 10/10 lines,
-420 s wall, 13 takes (3 lines retried: one runaway 13.5 s take at WER 0.94, two at 0.16-0.18),
-RTF 4.3, peak VRAM 5.5 GB. Batch 3 was not faster than batch 1 (RTF 3.8): a batch lasts as
-long as its longest member. Extrapolated to 45 lines: 30-38 min.
+Same 43-line production script (1,247 words, 5 dialogues), Dia (first anchor prompt) vs Chatterbox:
+
+| | Dia 1.6B | Chatterbox |
+|---|---|---|
+| mean WER (whisper large-v3-turbo) | 0.045 | 0.042 |
+| UTMOS mean | 3.43 | 4.45 |
+| single-speaker lines nearest their own role | 19/38 | 38/38 |
+| anchor consistency (mean pairwise cosine) | 0.74 | 0.95 |
+| anchor vs co-anchor similarity (lower = more distinct) | 0.74 | 0.59 |
+| wall time | ~35 min (two runs, 66 takes for 50 chunks) | 281 s |
+| peak VRAM | 5.2 GB (+ whisper) | ~6 GB |
+
+10-line test (2 dialogues, 1 nonverbal line), installed build: 10/10 lines, 321 s wall,
+RTF 3.0, peak VRAM 4.7 GB. With batch 3: 420 s, RTF 4.3.
+
+Failures seen and fixed: decoder overflow risk on long lines (chunking), whisper OOM next to
+Dia's torch cache (killed the worker after ~40 takes, twice; now the cache is emptied and
+the checker falls back to the CPU), results only written at the end (now per take, with
+resume), "(chuckles)" (not in Dia's trained list) giving non-speech takes (now sent as
+"(chuckle)").
