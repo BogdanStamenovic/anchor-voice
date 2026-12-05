@@ -160,6 +160,13 @@ def main() -> int:
             vc0 = VoiceCheck(vdir, ROLES)
             for uid, u in units.items():
                 b = u["best"]
+                if b and len(u["roles"]) == 2 and "voice_ok" not in b:
+                    x, sr = sf.read(b["path"], dtype="float32")
+                    ok, f0 = vc0.check_dialogue(x, sr, u["roles"], u["text"])
+                    b.update(voice_ok=ok, f0=f0)
+                    if not ok:
+                        b["score"] = b["score"] + 0.5
+                        log(f"{uid}: earlier dialogue take is one gender only (bands {f0}); re-rolling")
                 if b and len(u["roles"]) == 1 and "voice_ok" not in b:
                     x, sr = sf.read(b["path"], dtype="float32")
                     ok, sim, near, f0 = vc0.check(x, sr, u["roles"][0])
@@ -296,6 +303,12 @@ def main() -> int:
                         ok_voice, vsim, vnear, vf0 = vchk.check(w, SR, u["roles"][0])
                     except Exception as e:  # noqa: BLE001
                         log(f"{uid}: voice check failed: {e!r}")
+                elif vchk is not None and len(u["roles"]) == 2:
+                    try:
+                        ok_voice, vf0 = vchk.check_dialogue(w, SR, u["roles"], u["text"])
+                        vnear = "one gender only" if not ok_voice else None
+                    except Exception as e:  # noqa: BLE001
+                        log(f"{uid}: dialogue voice check failed: {e!r}")
                 # Wrong voice costs like a bad line but less than garbage: if every take
                 # drifts, the one with the right words still wins.
                 score = er + (0 if ok_pace else 1.0) + (0 if ok_voice else 0.5)

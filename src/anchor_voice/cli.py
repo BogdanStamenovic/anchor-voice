@@ -132,7 +132,8 @@ def cmd_batch(a) -> int:
         extra = ["--takes", str(a.takes), "--budget", str(a.budget)]
         if a.engine == "dia":
             extra += ["--batch", str(a.batch)] + (["--compile"] if a.compile else []) \
-                + (["--recheck-voice"] if a.recheck_voice else [])
+                + (["--recheck-voice"] if a.recheck_voice else []) \
+                + (["--temperature", str(a.temperature)] if a.temperature else [])
         r = run_engine(a.engine, items, out, vdir, work, extra, fresh=a.fresh)
         for i, v in r.get("lines", {}).items():
             if v.get("ok"):
@@ -246,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--budget", type=float, default=2100.0, help="seconds after which no more retries start")
     b.add_argument("--compile", action="store_true", default=os.environ.get("ANCHOR_VOICE_COMPILE") == "1",
                    help="torch.compile Dia's decoder (slow first run, cached after)")
+    b.add_argument("--temperature", type=float, default=None, help="Dia sampling temperature (worker default)")
     b.add_argument("--recheck-voice", action="store_true",
                    help="on resume, apply the role gate (speaker + pitch) to earlier takes too")
     b.add_argument("--fresh", action="store_true",

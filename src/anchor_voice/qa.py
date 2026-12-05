@@ -140,3 +140,34 @@ class VoiceCheck:
             if g in self.F0_MAX and f0 > self.F0_MAX[g]:
                 ok = False
         return ok, round(sims[role], 3), near, (round(f0) if f0 else None)
+
+    def check_dialogue(self, wav, sr, roles, text=""):
+        """Two roles of different gender in one take: each must own a real share of the
+        voiced frames in its pitch band, at least 40 % of its share of the words (15 % when
+        the text is unknown). Turns are not aligned to timestamps, so this catches a dialogue
+        rendered in one gender, not a single swapped turn. Same-gender pairs pass."""
+        ga, gb = self.GROUP.get(roles[0]), self.GROUP.get(roles[1])
+        if ga == gb:
+            return True, None
+        import librosa
+        x = np.asarray(wav, np.float32)
+        if sr != 16000:
+            n = int(len(x) * 16000 / sr)
+            x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+        f, v, _ = librosa.pyin(x, fmin=60, fmax=400, sr=16000, frame_length=1024)
+        f = f[v & ~np.isnan(f)]
+        if len(f) < 20:
+            return False, None
+        hi = float(np.mean(f >= self.F0_MIN["f"]))
+        lo = float(np.mean(f <= self.F0_MAX["m"]))
+        need = {"S1": 0.15, "S2": 0.15}
+        if text:
+            from .text import strip_nonverbals, turns
+            w = {"S1": 0, "S2": 0}
+            for tag, t in turns(text):
+                w[tag] += len(strip_nonverbals(t).split())
+            tot = max(1, w["S1"] + w["S2"])
+            need = {k: 0.4 * w[k] / tot for k in w}
+        band = {"f": hi, "m": lo}
+        ok = band[ga] >= need["S1"] and band[gb] >= need["S2"]
+        return ok, (round(hi, 2), round(lo, 2))
