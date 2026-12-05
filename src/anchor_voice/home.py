@@ -34,7 +34,9 @@ def env() -> dict[str, str]:
     e.update(HF_HOME=str(h / "hf"), TORCH_HOME=str(h / "torch"), XDG_CACHE_HOME=str(h / "cache"),
              UV_CACHE_DIR=str(h / "uv-cache"), TMPDIR=str(h / "tmp"),
              PYTHONPATH=str(REPO / "src"), PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
-             TOKENIZERS_PARALLELISM="false")
+             TOKENIZERS_PARALLELISM="false",
+             # torch.compile caches: default under ~ (root disk), and reused across runs.
+             TORCHINDUCTOR_CACHE_DIR=str(h / "inductor"), TRITON_CACHE_DIR=str(h / "triton"))
     return e
 
 

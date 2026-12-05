@@ -108,7 +108,7 @@ def cmd_batch(a) -> int:
     with gpu_lock():
         extra = ["--takes", str(a.takes), "--budget", str(a.budget)]
         if a.engine == "dia":
-            extra += ["--batch", str(a.batch)]
+            extra += ["--batch", str(a.batch)] + (["--compile"] if a.compile else [])
         r = run_engine(a.engine, items, out, vdir, work, extra)
         for i, v in r.get("lines", {}).items():
             if v.get("ok"):
@@ -202,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--takes", type=int, default=3, help="max takes per line (whisper-checked)")
     b.add_argument("--batch", type=int, default=int(os.environ.get("ANCHOR_VOICE_BATCH", "1")))
     b.add_argument("--budget", type=float, default=2100.0, help="seconds after which no more retries start")
+    b.add_argument("--compile", action="store_true", default=os.environ.get("ANCHOR_VOICE_COMPILE") == "1",
+                   help="torch.compile Dia's decoder (slow first run, cached after)")
     b.set_defaults(fn=cmd_batch)
     sub.add_parser("engines", help="list engines").set_defaults(fn=cmd_engines)
     sub.add_parser("doctor", help="check the install").set_defaults(fn=cmd_doctor)
