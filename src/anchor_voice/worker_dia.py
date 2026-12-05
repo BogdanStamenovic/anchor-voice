@@ -121,6 +121,8 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=0.90)
     ap.add_argument("--topk", type=int, default=45)
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="one base seed for every chunk (default: a per-chunk hash of its id)")
     ap.add_argument("--recheck-voice", action="store_true",
                     help="on resume, run the role gate on takes made before it existed")
     ap.add_argument("--assemble-only", action="store_true",
@@ -258,7 +260,7 @@ def main() -> int:
                     pr = prompt(tuple(u["roles"]))
                     est = FPS * (len(spoken_words(u["text"]).split()) / 2.2 + 3) * 1.3
                     maxtok = int(min(MAX_FRAMES, pr[0].shape[0] + est))
-                    seed = zlib.crc32(uid.encode()) + 7919 * u["tried"]
+                    seed = (zlib.crc32(uid.encode()) if a.seed is None else a.seed) + 7919 * u["tried"]
                     torch.manual_seed(seed)
                     np.random.seed(seed % 2**32)
                     t0 = time.time()
