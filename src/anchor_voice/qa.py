@@ -171,3 +171,22 @@ class VoiceCheck:
         band = {"f": hi, "m": lo}
         ok = band[ga] >= need["S1"] and band[gb] >= need["S2"]
         return ok, (round(hi, 2), round(lo, 2))
+
+
+def ends_ok(text: str, hyp: str) -> bool:
+    """Did the take reach the end of the line? Dia sometimes stops a word early
+    ("...wants the order with-", "...Panama had one hundred ninety-one [countries]": 3 of
+    7 lines on 2026-12-05). The overall WER barely moves for one lost word, so the last word
+    is checked on its own against the last three heard."""
+    import difflib
+
+    from .text import normalize, spoken_words
+
+    want = normalize(spoken_words(text)).split()
+    got = normalize(hyp).split()
+    if not want:
+        return True
+    if not got:
+        return False
+    last = want[-1]
+    return any(difflib.SequenceMatcher(None, last, g).ratio() >= 0.75 for g in got[-3:])

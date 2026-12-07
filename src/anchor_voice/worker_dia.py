@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from .qa import Checker, VoiceCheck, pace_ok
+from .qa import Checker, VoiceCheck, ends_ok, pace_ok
 from .home import ROLES
 from .text import spoken_words, turns
 
@@ -299,6 +299,7 @@ def main() -> int:
                     log(f"{uid}: whisper check failed: {e!r}")
                     er, hyp = 1.0, ""
                 ok_pace = pace_ok(u["text"], dur)
+                ok_end = ends_ok(u["text"], hyp)
                 ok_voice, vsim, vnear, vf0 = True, None, None, None
                 if vchk is not None and len(u["roles"]) == 1:
                     try:
@@ -313,8 +314,8 @@ def main() -> int:
                         log(f"{uid}: dialogue voice check failed: {e!r}")
                 # Wrong voice costs like a bad line but less than garbage: if every take
                 # drifts, the one with the right words still wins.
-                score = er + (0 if ok_pace else 1.0) + (0 if ok_voice else 0.5)
-                log(f"{uid} take {u['tried']}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'}"
+                score = er + (0 if ok_pace else 1.0) + (0 if ok_voice else 0.5) + (0 if ok_end else 0.5)
+                log(f"{uid} take {u['tried']}: {dur:.1f}s WER {er:.2f}{'' if ok_pace else ' BAD PACE'}{'' if ok_end else ' CUT SHORT'}"
                     f"{'' if ok_voice else f' WRONG VOICE (nearest {vnear}, own {vsim}, f0 {vf0})'} ({dt:.1f}s gen)")
                 if u["best"] is None or score < u["best"]["score"]:
                     p = udir / f"{uid}.wav"
