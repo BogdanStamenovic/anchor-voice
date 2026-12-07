@@ -135,6 +135,10 @@ def cmd_batch(a) -> int:
                 + (["--recheck-voice"] if a.recheck_voice else []) \
                 + (["--temperature", str(a.temperature)] if a.temperature else []) \
                 + (["--seed", str(a.seed)] if a.seed is not None else [])
+        elif a.engine == "fish":
+            extra += (["--compile"] if a.compile else []) \
+                + (["--temperature", str(a.temperature)] if a.temperature else []) \
+                + (["--seed", str(a.seed)] if a.seed is not None else [])
         r = run_engine(a.engine, items, out, vdir, work, extra, fresh=a.fresh)
         for i, v in r.get("lines", {}).items():
             if v.get("ok"):
@@ -216,7 +220,7 @@ def cmd_doctor(a) -> int:
     for name in ENGINES:
         check(venv_python(name).exists(), f"engine venv {name}", "ownbox update anchor-voice")
     hub = h / "hf/hub"
-    for repo in ("nari-labs/Dia-1.6B-0626", "ResembleAI/chatterbox", "mobiuslabsgmbh/faster-whisper-large-v3-turbo"):
+    for repo in [m for _, _, m, _ in ENGINES.values()] + ["mobiuslabsgmbh/faster-whisper-large-v3-turbo"]:
         d = hub / ("models--" + repo.replace("/", "--"))
         check(d.exists(), f"weights {repo}", "ownbox update anchor-voice downloads them")
     dac = Path.home() / ".cache/descript/dac"
@@ -247,10 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--batch", type=int, default=int(os.environ.get("ANCHOR_VOICE_BATCH", "1")))
     b.add_argument("--budget", type=float, default=2100.0, help="seconds after which no more retries start")
     b.add_argument("--compile", action="store_true", default=os.environ.get("ANCHOR_VOICE_COMPILE") == "1",
-                   help="torch.compile Dia's decoder (slow first run, cached after)")
-    b.add_argument("--temperature", type=float, default=None, help="Dia sampling temperature (worker default)")
+                   help="torch.compile the Dia or Fish decoder (slow first run, cached after)")
+    b.add_argument("--temperature", type=float, default=None, help="Dia/Fish sampling temperature (worker default)")
     b.add_argument("--seed", type=int, default=None,
-                   help="Dia: one base seed for every line instead of a per-line hash (re-rolls still shift it)")
+                   help="Dia/Fish: one base seed for every line instead of a per-line hash (re-rolls still shift it)")
     b.add_argument("--recheck-voice", action="store_true",
                    help="on resume, apply the role gate (speaker + pitch) to earlier takes too")
     b.add_argument("--fresh", action="store_true",

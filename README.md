@@ -1,8 +1,9 @@
 # anchor-voice
 
 A batch text-to-speech CLI that renders morning-brief's script, an anchor, a co-anchor and
-quote/interview voices, with Nari Labs' Dia 1.6B. It whisper-checks every line and retries
-the bad ones; Chatterbox takes over for any line Dia still fails.
+quote/interview voices, with Nari Labs' Dia 1.6B, Chatterbox or Fish Audio's fish-speech 1.5.
+It whisper-checks every line and retries the bad ones; Chatterbox takes over for any line the
+main engine still fails.
 
 ## How it works
 
@@ -82,9 +83,70 @@ Exit 0 only when every line was produced.
 | `--budget` | 2100 s | no new retry round starts after this |
 | `--fallback` | chatterbox | engine for lines Dia failed, or `none` |
 | `--fresh` | off | ignore an earlier run's finished takes in the same `--out` |
-| `--compile` (`ANCHOR_VOICE_COMPILE=1`) | off | torch.compile the decoder; not yet measured here |
+| `--compile` (`ANCHOR_VOICE_COMPILE=1`) | off | torch.compile the decoder (Dia, Fish) |
+| `ANCHOR_VOICE_FISH_MODEL` | `fishaudio/fish-speech-1.5` | weights the fish worker loads (must be in the HF cache) |
 | `ANCHOR_VOICE_GPU_LOCK` | `/tmp/morning-brief-gpu.lock` | flock path; empty disables it (for a caller already holding the lock) |
 | `ANCHOR_VOICE_VERBOSE=1` | | show the per-take log |
+
+## Voices: the three engines compared
+
+`--engine dia|chatterbox|fish`. Dia renders a dialogue in one pass; Chatterbox and Fish clone
+each role from its reference clip and render a dialogue turn by turn, so a turn can only be
+in its own cloned voice.
+
+**Fish** (`--engine fish`) runs fish-speech 1.5 (`fishaudio/fish-speech-1.5`, code v1.5.1)
+locally in its own venv. Each turn gets the role's clip and transcript as the reference, is
+whisper-checked and role-gated on its own, and is re-rolled with a new seed (up to `--takes`)
+until it passes. Nonverbals: fish-speech 1.5 has no emotion markers. Measured 2026-12-07, it
+read "(laughing)" aloud as the word "Laughing", so every whitelisted nonverbal is stripped.
+The mapping to Fish's markers (`(laughs)` -> `(laughing)`, `(chuckles)` -> `(chuckling)`,
+`(sighs)` -> `(sighing)`, ...) is in `text.py`, behind the worker's `--markers` flag, for a
+marker-capable model (OpenAudio S1). It is off by default because the installed model reads markers aloud.
+
+**Why 1.5 and not OpenAudio S1-mini:** `fishaudio/s1-mini` is gated on HuggingFace (it needs
+an account that has accepted the terms, plus a token), and S1 needs the newer fish-speech
+code. `fishaudio/s2-pro` is ungated but its weights are about 9 GB plus a 1.9 GB codec, which does not
+fit next to the 3.2 GB already held on the 8 GB card.
+
+**License:** the fish-speech 1.5 weights are CC-BY-NC-SA-4.0, so they are **non-commercial
+only**. That is fine for this private brief; any commercial use would need Fish Audio's
+commercial license. The fish-speech code is Apache-2.0.
+
+Measured 2026-12-07 on the same 43-line 2026-12-05 script (1,247 words, 5 dialogues), all
+three scored by one script (`/mnt/anchor-voice/lab/fish_eval.py`, not in the repo) using the workers' own checks: whisper
+large-v3-turbo (beam 1) WER, and the VoiceCheck role gate (single-speaker lines: embedding
+plus pitch band; dialogues: both genders' pitch shares). Dia = the 2026-12-05 production run
+(longer anchor prompt, role gate on; its WER here differs from the 0.045 in the 2026-12-05
+table below, which came from a different run and scorer); Chatterbox = the 2026-12-05 brief's own takes (first
+anchor prompt); Fish = `anchor-voice batch --engine fish --fallback none`, current voice set.
+
+| | Dia 1.6B | Chatterbox | Fish 1.5 |
+|---|---|---|---|
+| mean WER | 0.123 | 0.036 | **0.028** |
+| lines with WER > 0.12 | 9/43 | 3/43 | 1/43 |
+| role gate pass (whole lines) | 29/43 | **43/43** | 41/43 |
+| single-speaker lines in the wrong gender (embedding nearest role) | 6/38 | 0/38 | 0/38 |
+| dialogue gate pass | 5/5 | 5/5 | 5/5 |
+| UTMOS mean (a screen, see Limitations) | 3.35 | **4.45** | 4.24 |
+| total audio for the same script | 454 s | 465 s | 565 s (slower delivery) |
+| RTF, generation only | 3.0-3.8 | not logged | 0.92 eager, **0.30** compiled |
+| wall time / audio, incl. whisper and re-rolls | ~4.6 | 0.60 | 1.47 eager, 0.39 compiled |
+| wall time, 43 lines | ~35 min | 281 s | 830 s eager, **369 s** compiled (73-78 takes for 50 turns) |
+| peak VRAM (engine, + ~1.6 GB whisper) | 5.2 GB | ~6 GB | **2.1 GB** eager, 3.4 GB compiled |
+
+Fish's two gate failures, and all 20 of its role-gate rejections in the run, were the
+**pitch band** only: anchor turns at a median 149-164 Hz, just under the 165 Hz floor for
+female roles, while the embedding still put every one of them nearest the anchor (the anchor
+reference itself is 202 Hz). Fish reads the anchor lower than her reference but never
+switched her gender. 11 of 50 turns failed on the first take; 3 were still under the band
+after 3 takes. In `batch` those lines count as failed and go to the Chatterbox fallback
+unless `--fallback none`.
+
+The Fish worker runs torch.compile by default (`ANCHOR_VOICE_FISH_COMPILE=0` turns it off). The
+quality columns above are from the eager run. The compiled run of the same 43 lines took 369 s,
+with 13 first-take and 3 final pitch-band failures, the same pattern. The first compile ever
+costs about 220 s. After that the inductor cache in `ANCHOR_VOICE_HOME/inductor` brings it to
+about 25 s of warm-up. `ownbox update` does not warm the cache, because it should not touch the GPU.
 
 ## Limitations
 
@@ -110,6 +172,10 @@ Exit 0 only when every line was produced.
 - UTMOS rated flat Kokoro (4.50) and Chatterbox (4.45) above Dia (3.43); that predictor does
   not reward emphasis, so it was only used as a screen for broken audio.
 - Dia is English only; Serbian place names are pronounced the English way.
+- Fish 1.5 has no emotion markers, so nonverbals are silently dropped. It mangles some names
+  ("Bogdan" came out as "Bogged in"), and it reads slower than the other two (565 s of audio
+  for a script that takes 454-465 s on Dia and Chatterbox). Its weights are non-commercial
+  (CC-BY-NC-SA-4.0).
 - Dia2 is not an engine: its 2B weights are fp32 (7.5 GB) and do not fit 8 GB without a bf16
   cast, and the cast version sounded robotic to the listener.
 
