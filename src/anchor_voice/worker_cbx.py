@@ -1,7 +1,6 @@
-"""Chatterbox worker: the per-line fallback when Dia fails a line after its retries.
-Every role is cloned from the same fixed reference clip Dia uses, so a fallback line keeps
-roughly the same voice. Dialogues are rendered turn by turn and joined; nonverbals are
-dropped (Chatterbox would read them aloud)."""
+"""Chatterbox worker, the only engine since 2026-12-07 (Dia and Fish were measured and dropped;
+see README). Every role is cloned from its reference clip in the voice set. Dialogues are
+rendered turn by turn and joined; nonverbals are dropped (Chatterbox would read them aloud)."""
 from __future__ import annotations
 
 import argparse

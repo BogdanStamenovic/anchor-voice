@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import re
 
-NONVERBALS = ("laughs", "chuckles", "clears throat", "sighs", "gasps", "sniffs", "inhales",
+# Both spellings of chuckle: morning-brief writes "(chuckle)"; Chatterbox would read either aloud.
+NONVERBALS = ("laughs", "chuckles", "chuckle", "clears throat", "sighs", "gasps", "sniffs", "inhales",
               "exhales", "groans", "coughs")
 NV_RE = re.compile(r"\((?:%s)\)" % "|".join(NONVERBALS), re.I)
 TAG_RE = re.compile(r"\[(S[12])\]")
@@ -11,20 +12,6 @@ TAG_RE = re.compile(r"\[(S[12])\]")
 
 def strip_nonverbals(t: str) -> str:
     return re.sub(r"\s+", " ", NV_RE.sub(" ", t)).strip()
-
-
-# Fish Audio's emotion markers (OpenAudio S1 and later) for the whitelist entries that have an
-# equivalent; the rest are stripped. fish-speech 1.5, the engine installed here, has no
-# markers: measured 2026-12-07, it read "(laughing)" aloud as the word "Laughing", so the fish
-# worker strips everything unless run with --markers on a marker-capable model.
-FISH_MARKERS = {"laughs": "(laughing)", "chuckles": "(chuckling)", "sighs": "(sighing)",
-                "groans": "(groaning)", "gasps": "(surprised)", "exhales": "(relieved)"}
-
-
-def fish_text(t: str, markers: bool = False) -> str:
-    if markers:
-        t = NV_RE.sub(lambda m: " %s " % FISH_MARKERS.get(m.group(0)[1:-1].lower(), ""), t)
-    return strip_nonverbals(t)
 
 
 def turns(text: str) -> list[tuple[str, str]]:

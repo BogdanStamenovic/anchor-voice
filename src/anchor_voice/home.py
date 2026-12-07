@@ -12,9 +12,7 @@ GPU_LOCK = os.environ.get("ANCHOR_VOICE_GPU_LOCK", "/tmp/morning-brief-gpu.lock"
 
 ENGINES = {
     # name: (venv dir, worker module, model, sample rate)
-    "dia": ("dia1", "anchor_voice.worker_dia", "nari-labs/Dia-1.6B-0626", 44100),
     "chatterbox": ("cbx", "anchor_voice.worker_cbx", "ResembleAI/chatterbox", 24000),
-    "fish": ("fish", "anchor_voice.worker_fish", "fishaudio/fish-speech-1.5", 44100),
 }
 ROLES = ("anchor", "coanchor", "male", "female", "guest_male", "guest_female")
 

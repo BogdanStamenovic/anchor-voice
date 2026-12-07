@@ -101,10 +101,6 @@ def run_engine(engine: str, items: list[dict], out: Path, vdir: Path, work: Path
     if not res.exists():
         return {}
     doc = json.loads(res.read_text())
-    if engine == "dia" and not doc.get("stats", {}).get("final"):
-        # Crashed mid-run: join whatever chunks exist (no model load, no GPU).
-        subprocess.run(base + ["--assemble-only"], env=e, stderr=subprocess.DEVNULL)
-        doc = json.loads(res.read_text())
     return doc
 
 
@@ -130,15 +126,6 @@ def cmd_batch(a) -> int:
     produced: dict[str, dict] = {}
     with gpu_lock():
         extra = ["--takes", str(a.takes), "--budget", str(a.budget)]
-        if a.engine == "dia":
-            extra += ["--batch", str(a.batch)] + (["--compile"] if a.compile else []) \
-                + (["--recheck-voice"] if a.recheck_voice else []) \
-                + (["--temperature", str(a.temperature)] if a.temperature else []) \
-                + (["--seed", str(a.seed)] if a.seed is not None else [])
-        elif a.engine == "fish":
-            extra += (["--compile"] if a.compile else []) \
-                + (["--temperature", str(a.temperature)] if a.temperature else []) \
-                + (["--seed", str(a.seed)] if a.seed is not None else [])
         r = run_engine(a.engine, items, out, vdir, work, extra, fresh=a.fresh)
         for i, v in r.get("lines", {}).items():
             if v.get("ok"):
@@ -159,7 +146,7 @@ def cmd_batch(a) -> int:
         if left and fb and fb != a.engine:
             err(f"{len(left)} lines failed on {a.engine}; trying {fb}")
             # Fallback wavs go to their own directory and are copied in only for lines the
-            # main engine has nothing usable for, so they never overwrite a Dia take.
+            # main engine has nothing usable for, so they never overwrite a primary take.
             fbdir = work / fb
             fbdir.mkdir(exist_ok=True)
             r2 = run_engine(fb, left, fbdir, vdir, work, ["--takes", "2"], fresh=True)
@@ -223,8 +210,6 @@ def cmd_doctor(a) -> int:
     for repo in [m for _, _, m, _ in ENGINES.values()] + ["mobiuslabsgmbh/faster-whisper-large-v3-turbo"]:
         d = hub / ("models--" + repo.replace("/", "--"))
         check(d.exists(), f"weights {repo}", "ownbox update anchor-voice downloads them")
-    dac = Path.home() / ".cache/descript/dac"
-    check(dac.exists() and any(dac.iterdir()), f"DAC codec weights {dac}")
     v = voices_dir("default")
     check(all((v / f"{r}.wav").exists() and (v / f"{r}.txt").exists() for r in ROLES), f"voice set {v}: {', '.join(ROLES)}")
     try:
@@ -276,22 +261,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("batch", help="render every line of shots.json to DIR/<id>.wav + manifest.json")
-    b.add_argument("--engine", default="dia")
+    b.add_argument("--engine", default="chatterbox")
     b.add_argument("--voice", default="default", help="voice set name under voices/ or a directory")
     b.add_argument("--in", dest="inp", required=True)
     b.add_argument("--out", required=True)
     b.add_argument("--style", default="news", help="accepted for the contract; news is the only style")
-    b.add_argument("--fallback", default="chatterbox", help="engine for lines the main engine fails, or none")
+    b.add_argument("--fallback", default="none", help="engine for lines the main engine fails, or none")
     b.add_argument("--takes", type=int, default=3, help="max takes per line (whisper-checked)")
-    b.add_argument("--batch", type=int, default=int(os.environ.get("ANCHOR_VOICE_BATCH", "1")))
     b.add_argument("--budget", type=float, default=2100.0, help="seconds after which no more retries start")
-    b.add_argument("--compile", action="store_true", default=os.environ.get("ANCHOR_VOICE_COMPILE") == "1",
-                   help="torch.compile the Dia or Fish decoder (slow first run, cached after)")
-    b.add_argument("--temperature", type=float, default=None, help="Dia/Fish sampling temperature (worker default)")
-    b.add_argument("--seed", type=int, default=None,
-                   help="Dia/Fish: one base seed for every line instead of a per-line hash (re-rolls still shift it)")
-    b.add_argument("--recheck-voice", action="store_true",
-                   help="on resume, apply the role gate (speaker + pitch) to earlier takes too")
     b.add_argument("--fresh", action="store_true",
                    help="ignore finished takes from an earlier run into the same --out (default: resume)")
     b.set_defaults(fn=cmd_batch)
