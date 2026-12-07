@@ -45,6 +45,12 @@ def venv_python(engine: str) -> Path:
     return home() / "venvs" / ENGINES[engine][0] / "bin/python"
 
 
+CASTS = Path(os.environ.get("ANCHOR_VOICE_CASTS", "/mnt/anchor-voice/casts"))
+
+
 def voices_dir(voice: str) -> Path:
+    """A directory path, a cast made with `anchor-voice cast`, or a set shipped in the repo."""
     p = Path(voice)
-    return p if p.is_dir() else REPO / "voices" / voice
+    if p.is_dir():
+        return p
+    return CASTS / voice if (CASTS / voice).is_dir() else REPO / "voices" / voice

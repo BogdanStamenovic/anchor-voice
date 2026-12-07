@@ -236,6 +236,38 @@ def cmd_doctor(a) -> int:
     return EXIT_OK if bad == 0 else EXIT_FAIL
 
 
+def cmd_cast(a) -> int:
+    import json as _json
+
+    from .home import CASTS
+    pool = Path(a.pool)
+    if a.list:
+        meta = pool / "pool.json"
+        print(meta.read_text() if meta.exists() else "\n".join(sorted(p.stem for p in pool.glob("*.txt"))))
+        for c in sorted(CASTS.glob("*/cast.json")):
+            print(c.parent.name, c.read_text().strip())
+        return EXIT_OK
+    pairs = dict(r.split("=", 1) for r in a.roles if "=" in r)
+    bad = [r for r in pairs if r not in ROLES] + [i for i in pairs.values() if not (pool / f"{i}.wav").exists()]
+    if bad or len(pairs) != len(a.roles):
+        err(f"bad role or candidate: {bad or a.roles}; roles are {', '.join(ROLES)}")
+        return EXIT_USAGE
+    base = voices_dir(a.base)
+    dst = CASTS / a.name
+    tmp = CASTS / f".{a.name}.tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    for r in ROLES:
+        src = (pool / pairs[r]) if r in pairs else (base / r)
+        for ext in (".wav", ".txt"):
+            shutil.copyfile(f"{src}{ext}", tmp / f"{r}{ext}")
+    (tmp / "cast.json").write_text(_json.dumps({r: pairs.get(r, f"{a.base}:{r}") for r in ROLES}))
+    shutil.rmtree(dst, ignore_errors=True)
+    tmp.rename(dst)
+    print(_json.dumps({"cast": a.name, "dir": str(dst), "roles": {r: pairs.get(r, f"{a.base}:{r}") for r in ROLES}}))
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="anchor-voice", description=__doc__)
     ap.add_argument("--version", action="version", version=__version__)
@@ -260,6 +292,14 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--fresh", action="store_true",
                    help="ignore finished takes from an earlier run into the same --out (default: resume)")
     b.set_defaults(fn=cmd_batch)
+    c = sub.add_parser("cast", help="build a named voice set from a candidate pool: role=ID ...")
+    c.add_argument("name", help="cast name; use it later as --voice NAME")
+    c.add_argument("roles", nargs="*", help="role=ID pairs, e.g. anchor=F3 coanchor=M2")
+    c.add_argument("--pool", default="/mnt/anchor-voice/lab/pool",
+                   help="dir of <ID>.wav + <ID>.txt candidate pins")
+    c.add_argument("--base", default="default", help="set that fills roles not given")
+    c.add_argument("--list", action="store_true", help="show the pool and existing casts")
+    c.set_defaults(fn=cmd_cast)
     sub.add_parser("engines", help="list engines").set_defaults(fn=cmd_engines)
     sub.add_parser("doctor", help="check the install").set_defaults(fn=cmd_doctor)
     a = ap.parse_args(argv)

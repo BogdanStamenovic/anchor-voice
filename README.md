@@ -201,3 +201,19 @@ Dia's torch cache (killed the worker after ~40 takes, twice; now the cache is em
 the checker falls back to the CPU), results only written at the end (now per take, with
 resume), "(chuckles)" (not in Dia's trained list) giving non-speech takes (now sent as
 "(chuckle)").
+
+## Casting
+
+`anchor-voice cast NAME anchor=F3 coanchor=M2 ...` builds a named voice set from a
+candidate pool: a directory of `<ID>.wav` (a 5–7 s pin) and `<ID>.txt` (its transcript),
+plus an optional `pool.json`. The default pool is `/mnt/anchor-voice/lab/pool`. Roles you
+leave out come from `--base` (default: `default`). Casts live in `/mnt/anchor-voice/casts/NAME`
+(set `ANCHOR_VOICE_CASTS` to move them), and `--voice NAME` finds them before the
+repo's own sets. `cast --list` shows the pool and the existing casts.
+
+The pool of 2026-12-07 holds Expresso voice actors (CC-BY-NC-4.0) and LibriTTS-R
+narrators (CC-BY-4.0). Both are recordings their speakers released for speech research.
+Real-person pins are kept out of git.
+
+Keep pins short. Dia's prompt counts against its length budget, so 10–13 s pins cut
+both turns of a dialogue at 4.9 s on 2026-12-07; 5–7 s pins leave room.
