@@ -247,6 +247,9 @@ def cmd_cast(a) -> int:
         for c in sorted(CASTS.glob("*/cast.json")):
             print(c.parent.name, c.read_text().strip())
         return EXIT_OK
+    if not a.name:
+        err("cast needs a NAME (or --list)")
+        return EXIT_USAGE
     pairs = dict(r.split("=", 1) for r in a.roles if "=" in r)
     bad = [r for r in pairs if r not in ROLES] + [i for i in pairs.values() if not (pool / f"{i}.wav").exists()]
     if bad or len(pairs) != len(a.roles):
@@ -293,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="ignore finished takes from an earlier run into the same --out (default: resume)")
     b.set_defaults(fn=cmd_batch)
     c = sub.add_parser("cast", help="build a named voice set from a candidate pool: role=ID ...")
-    c.add_argument("name", help="cast name; use it later as --voice NAME")
+    c.add_argument("name", nargs="?", help="cast name; use it later as --voice NAME")
     c.add_argument("roles", nargs="*", help="role=ID pairs, e.g. anchor=F3 coanchor=M2")
     c.add_argument("--pool", default="/mnt/anchor-voice/lab/pool",
                    help="dir of <ID>.wav + <ID>.txt candidate pins")
