@@ -13,3 +13,7 @@ install:
     linux: [./ownbox.sh remove]
 command:
   linux: .venv/bin/anchor-voice
+
+dependencies:
+  - python
+  - uv
