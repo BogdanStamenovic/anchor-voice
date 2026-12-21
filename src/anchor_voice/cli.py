@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import __version__
+from . import __version__, _gpu_share
 from .home import ENGINES, GPU_LOCK, ROLES, env, home, venv_python, voices_dir
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
@@ -36,6 +36,21 @@ def gpu_lock():
         fcntl.flock(f, fcntl.LOCK_EX)
         if time.time() - t > 1:
             err(f"waited {time.time() - t:.0f}s for the GPU lock")
+        yield
+
+
+@contextmanager
+def gpu_room():
+    """Ask gpu-share for room, after the flock (so a job waiting on the lock reserves
+    nothing). Bound to this process: the engine worker and the Whisper checker are its
+    children, so their VRAM counts against it. 4500 MiB is a first guess (Chatterbox,
+    unmeasured); gpu-share learns the real peak. Broker down: proceeds unmanaged."""
+    try:
+        lease = _gpu_share.acquire("anchor-voice", mib=4500, cls="batch", wait_s=1800)
+    except _gpu_share.GpuDenied as e:
+        err(f"no GPU room within 30 min ({e}); the Chatterbox worker needs CUDA")
+        raise SystemExit(EXIT_FAIL)
+    with lease:
         yield
 
 
@@ -124,7 +139,7 @@ def cmd_batch(a) -> int:
     work.mkdir(exist_ok=True)
     t0 = time.time()
     produced: dict[str, dict] = {}
-    with gpu_lock():
+    with gpu_lock(), gpu_room():
         extra = ["--takes", str(a.takes), "--budget", str(a.budget)]
         r = run_engine(a.engine, items, out, vdir, work, extra, fresh=a.fresh)
         for i, v in r.get("lines", {}).items():
